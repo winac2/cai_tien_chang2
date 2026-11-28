@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SignMachine">
+<title>SignMachine</title>
+<style>
+  :root {
+    --bg: #e7e7e7;
+    --card: #e4e4e4;
+    --text: #000;
+    --green: #22c55e;
+    --red: #ef4444;
+    --blue: #3b82f6;
+    --gray: #6b7280;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  body { padding: calc(env(safe-area-inset-top, 0px) + 12px) 14px
+                  calc(env(safe-area-inset-bottom, 0px) + 20px); max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 22px; text-align: center; margin: 4px 0 12px; }
+
+  #stageWrap { position: relative; background: #000; border-radius: 14px; overflow: hidden;
+    aspect-ratio: 4 / 3; }
+  /* Mirror the preview like a selfie; features are mirrored separately in JS */
+  #stage { position: absolute; inset: 0; transform: scaleX(-1); }
+  #video, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #status { position: absolute; left: 0; right: 0; top: 0; padding: 6px 10px; font-size: 13px;
+    color: #fff; background: rgba(0,0,0,.45); }
+
+  #gesture { font-size: 22px; font-weight: 700; text-align: center; margin: 14px 0 6px; }
+  #conf { text-align: center; color: var(--gray); font-size: 13px; min-height: 18px; }
+
+  #message { background: var(--card); border-radius: 12px; padding: 12px 14px; margin: 12px 0;
+    font-size: 20px; font-weight: 700; color: #031618; min-height: 56px; overflow-wrap: anywhere; }
+
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+  button { border: 0; border-radius: 12px; padding: 14px 10px; font-size: 16px; font-weight: 700;
+    color: #fff; }
+  button:disabled { opacity: .45; }
+  .green { background: var(--green); } .red { background: var(--red); }
+  .blue { background: var(--blue); }   .dark { background: #374151; }
+</style>
+</head>
+<body>
+  <h1>SignMachine</h1>
+
+  <div id="stageWrap">
+    <div id="stage">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <div id="status">Starting…</div>
+  </div>
+
+  <div id="gesture">GESTURE: NONE</div>
+  <div id="conf"></div>
+
+  <div id="message">Message:</div>
+
+  <div class="row">
+    <button id="startBtn" class="green" disabled>Start Camera</button>
+    <button id="stopBtn"  class="red"   disabled>Stop Camera</button>
+    <button id="speakBtn" class="blue">Speak</button>
+    <button id="delBtn"   class="dark">Delete last word</button>
+  </div>
+  <div class="row">
+    <button id="clearBtn" class="dark" style="grid-column: 1 / -1">Clear message</button>
+  </div>
+
+  <!-- onnxruntime-web (classic script, defines global `ort`) -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js"></script>
+
+  <script type="module">
+    import { HandLandmarker, FilesetResolver, DrawingUtils }
+      from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+    // =====================================================
+    // CONFIG  (same values as the Python apps)
+    // =====================================================
+    const THRESHOLD    = 0.8;    // min probability to accept a gesture
+    const HOLD_TIME    = 0.35;   // seconds a gesture must be held
+    const LOST_GRACE   = 0.25;   // seconds of lost/uncertain detection tolerated (0 = strict desktop behaviour)
+    const MIRROR       = true;   // Python flips the frame before MediaPipe, so mirror x here too
+    const TRAIN_ASPECT = 4 / 3;  // aspect ratio of the training camera (1272x954 and 640x480 are both 4:3)
+
+    const MODEL_URL  = "model.onnx";
+    const LABELS_URL = "labels.json";
+    const LANDMARKER_URL =
+      "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+    const VISION_WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+    const ORT_WASM    = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/";
+
+    // =====================================================
+    // ELEMENTS / STATE
+    // =====================================================
+    const $ = (id) => document.getElementById(id);
+    const video = $("video");
+    const canvas = $("overlay");
+    const ctx = canvas.getContext("2d");
+
+    let session = null, inputName = "", probName = "";
+    let labels = [];
+    let landmarker = null, drawing = null;
+
+    let stream = null;
+    let running = false;
+    let lastVideoTime = -1;
+
+    // hold-logic state
+    let words = [];
+    let currentGesture = null;
+    let gestureStart = 0;
+    let committed = false;
+    let lastValidTime = 0;
+
+    function setStatus(t) { $("status").textContent = t; }
+
+    // =====================================================
+    // INIT  (model + hand tracker load in the background)
+    // =====================================================
+    async function createLandmarker(fileset) {
+      const options = (delegate) => ({
+        baseOptions: { modelAssetPath: LANDMARKER_URL, delegate },
+        runningMode: "VIDEO",
+        numHands: 1,
+        minHandDetectionConfidence: 0.7,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      });
+      try {
+        return await HandLandmarker.createFromOptions(fileset, options("GPU"));
+      } catch (e) {
+        console.warn("GPU delegate failed, using CPU", e);
+        return await HandLandmarker.createFromOptions(fileset, options("CPU"));
+      }
+    }
+
+    async function init() {
+      try {
+        if (location.protocol === "file:") {
+          throw new Error("Opened as a local file. Serve the folder over http (see instructions) or use the HTTPS link.");
+        }
+
+        setStatus("Loading model…");
+        const labelsRes = await fetch(LABELS_URL);
+        if (!labelsRes.ok) throw new Error(`labels.json not found (HTTP ${labelsRes.status})`);
+        labels = await labelsRes.json();
+
+        const modelRes = await fetch(MODEL_URL);
+        if (!modelRes.ok) throw new Error(`model.onnx not found (HTTP ${modelRes.status})`);
+        const modelBytes = new Uint8Array(await modelRes.arrayBuffer());
+        if (modelBytes.length < 100 || modelBytes[0] === 0x3c) {   // 0x3c = "<" -> got an HTML page
+          throw new Error("model.onnx is missing or is not a real ONNX file (server returned a web page).");
+        }
+
+        ort.env.wasm.wasmPaths = ORT_WASM;
+        ort.env.wasm.numThreads = 1;           // no SharedArrayBuffer needed
+        try {
+          session = await ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
+        } catch (e) {
+          throw new Error("ONNX model could not be loaded (" + (e.message || e) +
+            "). Re-run export_model.py from the latest version.");
+        }
+        inputName = session.inputNames[0];
+        probName = session.outputNames.find((n) => n.toLowerCase().includes("prob"))
+                   ?? session.outputNames[session.outputNames.length - 1];
+
+        setStatus("Loading hand tracker…");
+        const fileset = await FilesetResolver.forVisionTasks(VISION_WASM);
+        landmarker = await createLandmarker(fileset);
+        drawing = new DrawingUtils(ctx);
+
+        setStatus("Ready. Tap Start Camera.");
+        $("startBtn").disabled = false;
+      } catch (err) {
+        console.error(err);
+        setStatus("Load error: " + (err.message || err));
+      }
+    }
+
+    // =====================================================
+    // FEATURES + PREDICTION
+    // =====================================================
+    function buildFeatures(lm) {
+      // Rescale x so the hand has the same proportions as in a 4:3 training image
+      const aspect = (video.videoWidth / video.videoHeight) / TRAIN_ASPECT;
+
+      const xs = lm.map((p) => (MIRROR ? 1 - p.x : p.x) * aspect);
+      const ys = lm.map((p) => p.y);
+      const minX = Math.min(...xs);
+      const minY = Math.min(...ys);
+
+      // x' = x - min(x), y' = y - min(y)  (same order as the Python code: x0,y0,x1,y1,...)
+      const f = new Float32Array(42);
+      for (let i = 0; i < 21; i++) {
+        f[2 * i]     = xs[i] - minX;
+        f[2 * i + 1] = ys[i] - minY;
+      }
+      return f;
+    }
+
+    async function predict(lm) {
+      const features = buildFeatures(lm);
+      const out = await session.run({ [inputName]: new ort.Tensor("float32", features, [1, 42]) });
+      const probs = out[probName].data;
+
+      let best = 0;
+      for (let i = 1; i < probs.length; i++) if (probs[i] > probs[best]) best = i;
+
+      const conf = probs[best];
+      const label = conf > THRESHOLD ? (labels[best] ?? String(best)) : null;
+      return { label, conf };
+    }
+
+    // =====================================================
+    // HOLD LOGIC
+    // =====================================================
+    function resetHold() {
+      currentGesture = null;
+      gestureStart = 0;
+      committed = false;
+    }
+
+    function updateHold(pred, now) {
+      if (pred === null) {
+        if (now - lastValidTime > LOST_GRACE) resetHold();
+        return;
+      }
+      lastValidTime = now;
+
+      if (pred !== currentGesture) {
+        currentGesture = pred;
+        gestureStart = now;
+        committed = false;
+      } else if (!committed && now - gestureStart >= HOLD_TIME) {
+        words.push(pred);
+        committed = true;
+        renderMessage();
+      }
+    }
+
+    // =====================================================
+    // UI
+    // =====================================================
+    function renderMessage() {
+      $("message").textContent = "Message: " + words.join(" ");
+    }
+
+    function showGesture(text, confText) {
+      $("gesture").textContent = "GESTURE: " + text;
+      $("conf").textContent = confText || "";
+    }
+
+    function deleteLast() {
+      if (words.length) { words.pop(); renderMessage(); }
+    }
+
+    function speak() {
+      if (!words.length || !("speechSynthesis" in window)) return;
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(words.join(" "));
+      u.rate = 0.9;
+      speechSynthesis.speak(u);
+    }
+
+    // =====================================================
+    // CAMERA LOOP
+    // =====================================================
+    async function startCamera() {
+      if (running) return;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+      } catch (err) {
+        setStatus("Camera error: " + (err.message || err) + " (HTTPS required)");
+        return;
+      }
+
+      video.srcObject = stream;
+      await video.play();
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+
+      running = true;
+      lastVideoTime = -1;
+      resetHold();
+      $("startBtn").disabled = true;
+      $("stopBtn").disabled = false;
+      setStatus("Camera running");
+      requestAnimationFrame(loop);
+    }
+
+    function stopCamera() {
+      running = false;
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+      video.srcObject = null;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      resetHold();
+      showGesture("NONE", "");
+      $("startBtn").disabled = false;
+      $("stopBtn").disabled = true;
+      setStatus("Camera stopped");
+    }
+
+    async function loop() {
+      if (!running) return;
+
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+        const now = performance.now() / 1000;
+
+        const result = landmarker.detectForVideo(video, performance.now());
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        let label = null;
+
+        if (result.landmarks && result.landmarks.length > 0) {
+          const lm = result.landmarks[0];
+
+          drawing.drawConnectors(lm, HandLandmarker.HAND_CONNECTIONS, { color: "#00FF00", lineWidth: 3 });
+          drawing.drawLandmarks(lm, { color: "#FF0000", radius: 3 });
+
+          const { label: l, conf } = await predict(lm);
+          label = l;
+
+          if (l) showGesture(l.toUpperCase(), `Confidence: ${(conf * 100).toFixed(0)}%`);
+          else   showGesture("NONE", `Uncertain (${(conf * 100).toFixed(0)}%)`);
+        } else {
+          showGesture("NONE", "No hand detected");
+        }
+
+        updateHold(label, now);
+      }
+
+      if (running) requestAnimationFrame(loop);
+    }
+
+    // =====================================================
+    // EVENTS
+    // =====================================================
+    $("startBtn").addEventListener("click", startCamera);
+    $("stopBtn").addEventListener("click", stopCamera);
+    $("speakBtn").addEventListener("click", speak);
+    $("delBtn").addEventListener("click", deleteLast);
+    $("clearBtn").addEventListener("click", () => { words = []; renderMessage(); });
+    window.addEventListener("keydown", (e) => { if (e.key === "p" || e.key === "P") deleteLast(); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden && running) stopCamera(); });
+
+    renderMessage();
+    init();
+  </script>
+</body>
+</html>
