@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+
+  <touch deviceName="10-0038 generic ft5x06 (79)" mapToOutput="DSI-1" mouseEmulation="yes"/>
+
+  <windowRules>
+
+    <windowRule title="Sign Machine - Camera">
+      <action name="MoveToOutput" output="DSI-1"/>
+      <action name="Maximize"/>
+    </windowRule>
+
+    <windowRule title="Sign Machine - Message">
+      <action name="MoveToOutput" output="HDMI-A-1"/>
+      <action name="Maximize"/>
+    </windowRule>
+
+  </windowRules>
+
+</openbox_config>
+

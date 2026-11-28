@@ -1,0 +1,12 @@
+
+.venv*/
+venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+*.pem
+*.key
+*.log
+signmachine_benchmark_*.csv
+.DS_Store
