@@ -1,0 +1,10 @@
+[Desktop Entry]
+Icon=/home/nxthanh02/hkjowf/RASPI5/assets/logo_rounded.png
+Version=1.0
+Type=Application
+Name=Sign Machine
+Comment=Sign Language Recognition
+Exec=/home/nxthanh02/hkjowf/RASPI5/start_signmachine.sh
+Path=/home/nxthanh02/hkjowf/RASPI5
+Terminal=true
+Categories=Utility;
